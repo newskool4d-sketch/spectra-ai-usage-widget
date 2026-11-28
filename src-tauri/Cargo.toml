@@ -1,6 +1,6 @@
 [package]
 name = "spectra-native"
-version = "0.3.7"
+version = "0.3.8"
 description = "Native account and personal-plan quota bridge for SPECTRA"
 authors = ["SPECTRA"]
 edition = "2021"

@@ -317,6 +317,12 @@ impl StripState {
         }
     }
 
+    fn for_taskbar(model: Arc<Mutex<Option<StripModel>>>, on_click: Box<dyn Fn() + Send + 'static>) -> Self {
+        let mut state = Self::new(model, on_click);
+        state.follow_taskbar_owner = true;
+        state
+    }
+
     fn font_for_dpi(&self, dpi: u32) -> Result<HFONT, String> {
         if self.font.get().is_null() || self.font_dpi.get() != dpi {
             // 새 글꼴 생성이 성공해야 기존 캐시를 교체한다. 선택 중인 DC는 없어야 한다.
@@ -403,10 +409,7 @@ pub fn spawn(model: StripModel, on_click: Box<dyn Fn() + Send + 'static>) -> Res
     std::thread::Builder::new()
         .name("spectra-taskbar-strip".to_string())
         .spawn(move || {
-            let mut state = StripState::new(thread_model, on_click);
-            // Production follows Explorer. Disposable test windows remain independent.
-            state.follow_taskbar_owner = true;
-            let hwnd = match create_window(state) {
+            let hwnd = match create_window(StripState::for_taskbar(thread_model, on_click)) {
                 Ok(hwnd) => hwnd,
                 Err(error) => {
                     let _ = tx.send(Err(error));
@@ -550,7 +553,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 match sync_taskbar_owner(hwnd, state, taskbar) {
                     Ok(TaskbarOwnerSync::Missing) => return 0,
                     Ok(TaskbarOwnerSync::Changed) => {
-                        if let Err(error) = redraw(hwnd) {
+                        if let Err(error) = redraw_with_order(hwnd, Some(taskbar), tray_left) {
                             eprintln!("spectra: strip owner recovery failed: {error}");
                         }
                         return 0;
@@ -562,11 +565,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 }
             }
-            if let Some(insert_after) = taskbar_recovery_anchor(hwnd, taskbar) {
-                if let Err(error) = redraw_with_order(hwnd, insert_after) {
-                    // Keep the existing surface visible so a transient reorder failure retries.
-                    eprintln!("spectra: strip shell recovery failed: {error}");
-                }
+            if let Err(error) = recover_occluded_strip(hwnd, taskbar) {
+                eprintln!("spectra: strip shell recovery failed: {error}");
             }
             0
         }
@@ -1087,11 +1087,34 @@ fn taskbar_recovery_anchor(strip: HWND, taskbar: HWND) -> Option<HWND> {
     }
 }
 
-fn redraw(hwnd: HWND) -> Result<(), String> {
-    redraw_with_order(hwnd, HWND_TOPMOST)
+fn recover_occluded_strip(hwnd: HWND, covering_window: HWND) -> Result<(), String> {
+    if taskbar_recovery_anchor(hwnd, covering_window).is_some() {
+        redraw_with_order(hwnd, Some(covering_window), tray_left)?;
+    }
+    Ok(())
 }
 
-fn redraw_with_order(hwnd: HWND, insert_after: HWND) -> Result<(), String> {
+fn restore_visible_order(hwnd: HWND, state: &StripState, covering_window: HWND) -> Result<(), String> {
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+    if (state.follow_taskbar_owner || !owner.is_null()) && (owner.is_null() || owner != state.attached_taskbar.get()) {
+        return Ok(()); // During a shell-band transition the attachment may temporarily be unreadable.
+    }
+    if let Some(anchor) = taskbar_recovery_anchor(hwnd, covering_window) {
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE;
+        if unsafe { SetWindowPos(hwnd, anchor, 0, 0, 0, 0, flags) } == 0 {
+            return Err(win32_error("SetWindowPos shell recovery"));
+        }
+    }
+    Ok(())
+}
+
+fn redraw(hwnd: HWND) -> Result<(), String> {
+    redraw_with_order(hwnd, None, tray_left)
+}
+
+fn redraw_with_order(
+    hwnd: HWND, recovery_cover: Option<HWND>, get_tray_left: impl FnOnce() -> Option<i32>,
+) -> Result<(), String> {
     let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StripState).as_ref() };
     let Some(state) = state else { return Ok(()) };
     if state.follow_taskbar_owner {
@@ -1099,8 +1122,8 @@ fn redraw_with_order(hwnd: HWND, insert_after: HWND) -> Result<(), String> {
         if sync_taskbar_owner(hwnd, state, taskbar)? == TaskbarOwnerSync::Missing { return Ok(()); }
     }
     let model = state.model.lock().ok().and_then(|slot| slot.clone());
-    state.sync_tooltip(model.as_ref().map(|model| model.tooltip.as_str()).unwrap_or_default());
     let Some(mut model) = model else {
+        state.sync_tooltip("");
         state.shell_recovery_pending.set(false);
         hide_strip(hwnd);
         return Ok(());
@@ -1110,7 +1133,7 @@ fn redraw_with_order(hwnd: HWND, insert_after: HWND) -> Result<(), String> {
         hide_strip(hwnd);
         return Ok(());
     }
-    let (Some((taskbar, edge, dpi)), Some(tray)) = (taskbar_rect(), tray_left()) else {
+    let (Some((taskbar, edge, dpi)), Some(tray)) = (taskbar_rect(), get_tray_left()) else {
         if state.follow_taskbar_owner { state.shell_recovery_pending.set(true); }
         if !state.follow_taskbar_owner || unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
             hide_strip(hwnd);
@@ -1123,19 +1146,19 @@ fn redraw_with_order(hwnd: HWND, insert_after: HWND) -> Result<(), String> {
         hide_strip(hwnd);
         return Ok(());
     }
-    render_at_geometry_with_order(hwnd, state, &mut model, taskbar, edge, tray, dpi, insert_after)
+    render_at_geometry_with_order(hwnd, state, &mut model, taskbar, edge, tray, dpi, recovery_cover)
 }
 
 #[cfg(test)]
 fn render_at_geometry(
     hwnd: HWND, state: &StripState, model: &mut StripModel, taskbar: StripRect, edge: TaskbarEdge, tray: i32, dpi: u32,
 ) -> Result<(), String> {
-    render_at_geometry_with_order(hwnd, state, model, taskbar, edge, tray, dpi, HWND_TOPMOST)
+    render_at_geometry_with_order(hwnd, state, model, taskbar, edge, tray, dpi, None)
 }
 
 fn render_at_geometry_with_order(
     hwnd: HWND, state: &StripState, model: &mut StripModel, taskbar: StripRect, edge: TaskbarEdge,
-    tray: i32, dpi: u32, insert_after: HWND,
+    tray: i32, dpi: u32, recovery_cover: Option<HWND>,
 ) -> Result<(), String> {
     // 이동 전 스트립 HWND는 이전 모니터의 DPI를 유지할 수 있다.
     // 작업표시줄의 DPI를 사용해야 공간 부족으로 숨긴 뒤에도 새 모니터에서 복원된다.
@@ -1156,7 +1179,6 @@ fn render_at_geometry_with_order(
         hide_strip(hwnd);
         return Ok(());
     };
-    state.sync_tooltip(&tooltip);
     let surface = &rendered.surface;
     unsafe {
         let mut position = POINT { x, y };
@@ -1166,15 +1188,20 @@ fn render_at_geometry_with_order(
         if UpdateLayeredWindow(hwnd, surface.screen, &mut position, &mut size, surface.dc, &mut source, 0 as COLORREF, &blend, ULW_ALPHA) == 0 {
             return Err(win32_error("UpdateLayeredWindow"));
         }
+        // The layered bitmap is now committed, even if the subsequent placement fails.
+        state.sync_tooltip(&tooltip);
         let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
-        // Owned strips follow Explorer's band/order. An explicit TOPMOST reorder
-        // must not split that group when Quick Settings changes the shell band.
-        if state.follow_taskbar_owner || !GetWindow(hwnd, GW_OWNER).is_null() {
+        if recovery_cover.is_some() || state.follow_taskbar_owner || !GetWindow(hwnd, GW_OWNER).is_null() {
             flags |= SWP_NOZORDER;
         }
-        if SetWindowPos(hwnd, insert_after, x, y, width, height, flags) == 0 {
+        if SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags) == 0 {
             return Err(win32_error("SetWindowPos"));
         }
+    }
+    // Showing or rebinding an owned popup need not put it above Explorer. Measure the actual
+    // order after showing it so initially hidden strips and already-visible strips both recover.
+    if let Some(cover) = recovery_cover {
+        restore_visible_order(hwnd, state, cover)?;
     }
     state.shell_recovery_pending.set(false);
     state.enable_tooltip(true);
@@ -1652,6 +1679,76 @@ mod tests {
                 SWP_NOACTIVATE | SWP_NOSIZE), 0);
             ShowWindow(taskbar, SW_HIDE);
             assert!(taskbar_recovery_anchor(strip, taskbar).is_none());
+        }).join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a visible Windows taskbar; run with --ignored --test-threads=1"]
+    fn owned_timer_recovers_covered_strip_and_commits_tooltip_with_pixels() {
+        std::thread::spawn(|| unsafe {
+            let model = |value: &str| StripModel {
+                segments: vec![StripSegment { label: "Codex".into(), window_label: Some("5h"),
+                    value: value.into(), value_color: [0; 3], stale: false }],
+                tooltip: format!("Codex 5h {value}"),
+            };
+            let shared = Arc::new(Mutex::new(Some(model("100%"))));
+            let hwnd = create_window(StripState::for_taskbar(Arc::clone(&shared), Box::new(|| {}))).unwrap();
+            let state = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StripState);
+            let taskbar = current_taskbar();
+            let foreground = GetForegroundWindow();
+            let (bounds, _, _) = taskbar_rect().expect("requires a visible horizontal taskbar");
+            assert!(!should_hide(hwnd));
+            assert!(state.follow_taskbar_owner);
+            // Begin behind Explorer, as a surviving popup can be before binding a replacement shell.
+            assert_ne!(SetWindowPos(hwnd, taskbar, bounds.left, bounds.top, 10, 10,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW), 0);
+            assert!(taskbar_recovery_anchor(hwnd, taskbar).is_some());
+            SendMessageW(hwnd, WM_TIMER, SHELL_RECOVERY_TIMER, 0);
+            assert_eq!(GetWindow(hwnd, GW_OWNER), taskbar);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert!(taskbar_recovery_anchor(hwnd, taskbar).is_none(), "owned strip must be above Explorer");
+
+            let width = || {
+                let mut rect: RECT = std::mem::zeroed();
+                assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+                rect.right - rect.left
+            };
+            let tooltip = || state.tooltip.borrow().as_ref().unwrap().text.clone();
+            // Exercise the stable-owner recovery branch with an overlapping, disposable shell
+            // surface. Windows normally prevents placing an owned popup below its actual owner.
+            let mut surface: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(hwnd, &mut surface), 0);
+            let cover = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                wide("STATIC").as_ptr(), std::ptr::null(), WS_POPUP, surface.left, surface.top, 10, 10,
+                std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+            assert!(!cover.is_null());
+            assert_ne!(SetLayeredWindowAttributes(cover, 0, 1, LWA_ALPHA), 0);
+            assert_ne!(SetWindowPos(cover, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW), 0);
+            assert!(taskbar_recovery_anchor(hwnd, cover).is_some());
+            recover_occluded_strip(hwnd, cover).unwrap();
+            assert!(taskbar_recovery_anchor(hwnd, cover).is_none());
+            assert_eq!(GetWindow(hwnd, GW_OWNER), taskbar);
+            assert_ne!(DestroyWindow(cover), 0);
+
+            let old_width = width();
+            assert_eq!(tooltip(), wide("Codex 5h 100%"));
+            *shared.lock().unwrap() = Some(model("1%"));
+            redraw_with_order(hwnd, None, || None).unwrap();
+            assert!(state.shell_recovery_pending.get());
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(width(), old_width);
+            assert_eq!(tooltip(), wide("Codex 5h 100%"), "keep the tooltip of the still-visible frame");
+
+            SendMessageW(hwnd, WM_TIMER, SHELL_RECOVERY_TIMER, 0);
+            assert!(!state.shell_recovery_pending.get());
+            assert!(width() < old_width, "paint the shorter value on recovery");
+            assert_eq!(tooltip(), wide("Codex 5h 1%"));
+            assert_eq!(GetWindow(hwnd, GW_OWNER), taskbar);
+            assert!(taskbar_recovery_anchor(hwnd, taskbar).is_none());
+            assert_eq!(GetForegroundWindow(), foreground);
+            assert_ne!(DestroyWindow(hwnd), 0);
+            discard_quit_message();
         }).join().unwrap();
     }
 
