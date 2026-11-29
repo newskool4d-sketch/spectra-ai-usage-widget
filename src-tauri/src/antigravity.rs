@@ -179,18 +179,30 @@ pub(crate) fn is_summary_window(window: &ProviderQuotaWindow) -> bool {
     window.model_group_id.as_deref() == Some("gemini")
 }
 
-fn group_label(group: &str) -> Option<&'static str> {
+/// 공급자가 정한 버킷 식별자만 모델군 ID로 받는다. 자유 형식 문자열은 저장·표시하지 않는다.
+fn valid_group_id(id: &str) -> bool {
+    (1..=40).contains(&id.len()) && !id.starts_with(['-', '.']) && !id.ends_with(['-', '.'])
+        && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
+}
+
+/// 알려진 모델군은 CLI /usage 표기를 쓰고, 새로 생긴 모델군은 식별자를 다듬어 그대로 보여 준다.
+fn group_label(group: &str) -> String {
     match group {
-        "gemini" => Some("Gemini"),
-        "claude-gpt" => Some("Claude · GPT"),
-        "gemini-4-argon" => Some("Gemini 4 Argon"),
-        _ => None,
+        "gemini" => "Gemini".into(),
+        "claude-gpt" => "Claude · GPT".into(),
+        "gemini-4-argon" => "Gemini 4 Argon".into(),
+        _ => group.split('-').filter(|word| !word.is_empty()).map(|word| match word {
+            "gpt" => "GPT".to_string(),
+            _ => { let mut chars = word.chars(); chars.next().map(|first| first.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default() }
+        }).collect::<Vec<_>>().join(" "),
     }
 }
 
-// Bucket identifiers are public provider metadata, not model display names. Unknown
-// durations/groups stay unavailable; never invent a percentage for remaining_amount.
-fn bucket_parts(bucket: &str) -> Option<(&'static str, &'static str)> {
+// Bucket identifiers are public provider metadata, not model display names. The alias
+// table only merges known spellings; a model group the provider adds or renames passes
+// through under its own identifier so it does not silently disappear. Unknown durations
+// stay unavailable; never invent a percentage for remaining_amount.
+fn bucket_parts(bucket: &str) -> Option<(String, &'static str)> {
     let normalized = bucket.to_ascii_lowercase().replace('_', "-");
     let (prefix, period) = [
         ("-weekly", "weekly"), ("-7d", "weekly"), ("-seven-day", "weekly"),
@@ -201,9 +213,10 @@ fn bucket_parts(bucket: &str) -> Option<(&'static str, &'static str)> {
         "gemini" | "gemini-models" => "gemini",
         "claude" | "gpt" | "claude-gpt" | "claude-and-gpt" | "claude-gpt-models" | "3p" => "claude-gpt",
         "gemini-4-argon" | "gemini-argon" | "argon" | "gemini-argon-wtu" => "gemini-4-argon",
+        other if valid_group_id(other) => other,
         _ => return None,
     };
-    Some((group, period))
+    Some((group.to_string(), period))
 }
 
 fn extract_cache(input: &Value, now: u64) -> Option<Cache> {
@@ -227,7 +240,7 @@ fn extract_cache(input: &Value, now: u64) -> Option<Cache> {
                 existing.resets_at = resets_at;
             }
         } else {
-            quotas.push(Quota { group: group.into(), period: period.into(), remaining: fraction * 100.0, resets_at });
+            quotas.push(Quota { group, period: period.into(), remaining: fraction * 100.0, resets_at });
         }
     }
     if quotas.is_empty() { return None; }
@@ -335,11 +348,11 @@ fn snapshot_at(cache: Option<Cache>, runtime: bool, bridge: bool, now: u64) -> P
     if !runtime || !bridge { return result; }
     let Some(cache) = cache.filter(|cache| cache.captured_at <= now && cache.captured_at > 0) else { return result; };
     for quota in &cache.quotas {
-        let Some(group_label) = group_label(&quota.group) else { continue; };
+        if !valid_group_id(&quota.group) { continue; }
         if !quota.remaining.is_finite() || !(0.0..=100.0).contains(&quota.remaining) { continue; }
         let (label, duration) = match quota.period.as_str() { "rolling" => ("5시간 한도", 300), "weekly" => ("주간 한도", 10080), _ => continue };
         result.windows.push(ProviderQuotaWindow {
-            id: quota.period.clone(), model_group_id: Some(quota.group.clone()), model_group_label: Some(group_label.into()),
+            id: quota.period.clone(), model_group_id: Some(quota.group.clone()), model_group_label: Some(group_label(&quota.group)),
             label: label.into(), used_percent: 100.0 - quota.remaining, remaining_percent: quota.remaining,
             resets_at: quota.resets_at, window_duration_mins: Some(duration),
         });
@@ -434,11 +447,28 @@ mod tests {
     fn invalid_disabled_unknown_and_amount_only_buckets_do_not_become_percentages() {
         let p = json!({"product":"antigravity","quota": {
             "gemini-weekly":{"remaining_fraction":1.1}, "gemini-five-hour":{"remaining_fraction":0.8,"disabled":true},
-            "gemini-4-argon-weekly":{"remaining_amount":83}, "private-title-weekly":{"remaining_fraction":1.0}
+            "gemini-4-argon-weekly":{"remaining_amount":83}, "Private Title@x-weekly":{"remaining_fraction":1.0},
+            "new-model-monthly":{"remaining_fraction":1.0}
         }});
         assert!(extract_cache(&p, 1000).is_none());
         let mut wrong = payload(); wrong["product"] = json!("other");
         assert!(extract_cache(&wrong, 1000).is_none());
+    }
+
+    #[test]
+    fn renamed_or_new_model_groups_pass_through_to_the_detail_view() {
+        let input = json!({"product":"antigravity","quota": {
+            "gemini_5_neon-weekly":{"remaining_fraction":0.4}, "gemini-5-neon-5h":{"remaining_fraction":0.6},
+            "gpt-next-weekly":{"remaining_fraction":0.2}
+        }});
+        let cache = extract_cache(&input, 1000).unwrap();
+        assert_eq!(cache.quotas.len(), 3);
+        let snapshot = snapshot_at(Some(cache), true, true, 1100);
+        let labels = snapshot.windows.iter().map(|w| (w.model_group_id.as_deref().unwrap(), w.model_group_label.as_deref().unwrap())).collect::<Vec<_>>();
+        assert!(labels.contains(&("gemini-5-neon", "Gemini 5 Neon")));
+        assert!(labels.contains(&("gpt-next", "GPT Next")));
+        // 새 모델군은 상세 표시에만 나오고, 요약 값은 여전히 Gemini 모델군만 따른다.
+        assert!(!snapshot.windows.iter().any(is_summary_window));
     }
 
     #[test]
