@@ -53,7 +53,7 @@ pub fn prune(points: &mut Vec<UsageHistoryPoint>, now: u64) {
 /// because its reset epoch is part of the bucket identity. Failed and stale lookups add no data.
 pub fn record(points: &mut Vec<UsageHistoryPoint>, snapshot: &ProviderUsageSnapshot, now: u64) -> bool {
     if snapshot.connection_state != "connected" || snapshot.live_failure.is_some()
-        || !matches!(snapshot.source.as_deref(), Some("codex-app-server" | "claude-statusline" | "claude-usage-api" | "antigravity-statusline")) {
+        || !matches!(snapshot.source.as_deref(), Some("codex-app-server" | "claude-statusline" | "claude-usage-api" | "antigravity-statusline" | "antigravity-usage")) {
         return false;
     }
     let Some(captured_at) = snapshot.last_synced_at else { return false };

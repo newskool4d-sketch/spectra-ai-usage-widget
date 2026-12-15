@@ -99,7 +99,7 @@ function quotaFromSnapshot(snapshot: NativeProviderUsageSnapshot, fallback: Plan
       : snapshot.connectionState === "waiting-for-usage"
         ? "waiting"
         : snapshot.connectionState;
-  const verified = snapshot.windows.length > 0 && (snapshot.source === "codex-app-server" || snapshot.source === "claude-statusline" || snapshot.source === "claude-usage-api" || snapshot.source === "antigravity-statusline");
+  const verified = snapshot.windows.length > 0 && (snapshot.source === "codex-app-server" || snapshot.source === "claude-statusline" || snapshot.source === "claude-usage-api" || snapshot.source === "antigravity-statusline" || snapshot.source === "antigravity-usage");
   const windows = snapshot.windows.length > 0
     ? snapshot.windows.map(window => ({
         id: window.id,
@@ -169,7 +169,8 @@ function connectionLabel(quota: PlanQuota) {
 }
 
 function sourceLabel(quota: PlanQuota) {
-  if (quota.source === "antigravity-statusline") return "Antigravity CLI 상태선 · 실행 시 갱신";
+  if (quota.source === "antigravity-usage") return "Antigravity CLI · 사용량 조회";
+  if (quota.source === "antigravity-statusline") return "Antigravity CLI · 상태줄 수신";
   if (quota.source === "codex-app-server") return "Codex 공식 App Server";
   if (quota.source === "claude-statusline") return "Claude Code 공식 상태선";
   if (quota.source === "claude-usage-api") return "Claude 공식 사용량 조회";
@@ -244,7 +245,7 @@ const QuotaHero = memo(function QuotaHero({ activeQuota, group, quotaWindow, now
     <div className="hero-reading"><div className="hero-value">{percent ?? "—"}{percent !== null ? <span>%</span> : null}</div><span>{quotaWindow?.label ?? "한도"} {available ? "남음" : "확인 대기"}</span></div>
     <div className="quota-meter" role="meter" aria-label={quotaWindow?.label ?? "잔여량"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined} aria-valuetext={percent === null ? "확인된 데이터 없음" : `${percent}% 남음`}><i style={{ width: `${percent ?? 0}%` }} /></div>
     <div className="hero-reset"><Icon name="refresh" size={15} /><span>{available ? quotaWindow?.resetsAt ? `${formatReset(quotaWindow.resetsAt / 1000)} 초기화` : quotaWindow?.resetLabel : quotaWindow?.resetsAt && quotaWindow.resetsAt <= now ? "초기화 후 새 데이터 대기" : activeQuota.statusMessage}</span></div>
-    {activeQuota.connectionState === "stale" || activeQuota.connectionState === "error" || (activeQuota.providerId === "antigravity" && activeQuota.confidence === "verified" && antigravityFreshness(activeQuota, now) === "CLI 실행 후 갱신 필요") ? <p className="freshness-note">{connectionLabel(activeQuota)} · 마지막 수집값입니다.</p> : null}
+    {activeQuota.connectionState === "stale" || activeQuota.connectionState === "error" || (activeQuota.providerId === "antigravity" && activeQuota.confidence === "verified" && antigravityFreshness(activeQuota, now) === "갱신 대기 (CLI 캐시)") ? <p className="freshness-note">{connectionLabel(activeQuota)} · 마지막 수집값입니다.</p> : null}
   </section>;
 });
 
@@ -287,7 +288,7 @@ const SubscriptionPanel = memo(function SubscriptionPanel({ activeProvider, acti
   return <section className="subscription-panel"><div className="section-heading"><div><span className="eyebrow">연결된 구독 모델</span><h2>{activeQuota.planName}</h2><p>{activeQuota.accountLabel}</p></div><button type="button" className="secondary-action" onClick={() => onOpenOAuth(activeProvider.id)}>연결 관리</button></div>
     <dl className="subscription-meta"><div><dt>서비스</dt><dd>{activeProvider.name}</dd></div><div><dt>데이터 출처</dt><dd>{sourceLabel(activeQuota)}</dd></div><div><dt>마지막 수집</dt><dd>{activeQuota.lastSyncedAt ?? "아직 수집되지 않음"}</dd></div><div><dt>연결 상태</dt><dd>{connectionLabel(activeQuota)}</dd></div></dl>
     <div className="subscription-groups">{groups.map(item => <section key={item.id}><h3>{item.label}</h3>{item.windows.map(window => <div className="subscription-window" key={window.id}><span>{window.label}</span><strong>{percentFor(activeQuota, window, now)}</strong><small>{window.resetsAt ? `${formatReset(window.resetsAt / 1000)} 초기화` : window.resetLabel}</small></div>)}</section>)}</div>
-    {activeProvider.id === "antigravity" ? <p className="view-description">Claude 직접 구독과 별도 한도입니다. Antigravity CLI 실행 시 갱신됩니다.</p> : null}
+    {activeProvider.id === "antigravity" ? <p className="view-description">Claude 직접 구독과 별도 한도입니다. 사용량 연결 후 작업표시줄 표시를 켜면 약 5분마다 갱신됩니다.</p> : null}
   </section>;
 });
 
@@ -406,7 +407,7 @@ const OAuthDialog = memo(function OAuthDialog({ open, provider, quota, startResu
     <div className="oauth-dialog-header"><div><span className="eyebrow">공식 계정 연결</span><h2 id="oauth-dialog-title">{provider.name} 계정 및 사용량</h2></div><button ref={closeButtonRef} type="button" className="icon-button oauth-close" onClick={onClose} aria-label="연결 창 닫기"><Icon name="x" size={17} /></button></div>
     <div className="oauth-provider"><ProviderLogo provider={provider} size="lg" /><div><strong>{quota.planName}</strong><span>공급자 공식 로그인</span></div></div>
     <div className="oauth-capability-note"><span>조회 출처</span><strong>{sourceLabel(quota)}</strong><span>연결 상태</span><strong>{connectionLabel(quota)}</strong></div>
-    <p className="view-description">공급자가 로그인을 관리하며 SPECTRA는 한도만 읽습니다.{provider.id === "antigravity" ? " 브리지 설치 후 Antigravity CLI를 실행하면 갱신됩니다." : ""}</p>
+    <p className="view-description">공급자가 로그인을 관리하며 SPECTRA는 한도만 읽습니다.{provider.id === "antigravity" ? " 브리지를 설치하면 앱 시작과 새로고침 때 조회하며 작업표시줄 표시 중에는 약 5분마다 확인합니다." : ""}</p>
     <div id="oauth-dialog-description" className="oauth-demo-note"><Icon name="shield" size={14} /><span>{startResult?.message ?? quota.statusMessage}</span></div>
     <div className="oauth-dialog-actions"><button type="button" className="secondary-action" onClick={onClose}>닫기</button>{(provider.id === "claude" || provider.id === "antigravity") && quota.bridgeInstalled ? <button type="button" className="danger-action" onClick={() => onDisconnect(provider.id)}>브리지 제거</button> : null}<button type="button" className="primary-action" disabled={unsupported || runtimeMissing || loginPending} onClick={() => onConnect(provider.id, action)}>{loginPending ? "브라우저 로그인 진행 중" : primaryLabel}</button></div>
   </div></div>;
@@ -534,10 +535,10 @@ export function App() {
     }
   }, [strip]);
 
-  const refreshProvider = useCallback(async (id: ProviderId) => {
+  const refreshProvider = useCallback(async (id: ProviderId, cacheOnly = false) => {
     const ticket = refreshSequence.begin(id);
     try {
-      const snapshot = await getNativeProviderUsage(id);
+      const snapshot = await getNativeProviderUsage(id, cacheOnly);
       if (!snapshot) return null;
       if (!refreshSequence.isCurrent(id, ticket)) return snapshot;
       setQuotas(current => ({ ...current, [id]: quotaFromSnapshot(snapshot, planQuotas[id]) }));
@@ -573,7 +574,8 @@ export function App() {
       window.clearTimeout(timer);
       if (document.visibilityState === "visible") {
         pending = true;
-        await refreshProvider("antigravity");
+        // Focus and visibility events only read the latest captured data.
+        await refreshProvider("antigravity", true);
         if (!disposed) await loadHistory();
         pending = false;
       }

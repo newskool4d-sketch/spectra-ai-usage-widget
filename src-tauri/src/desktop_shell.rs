@@ -429,6 +429,7 @@ pub(crate) fn ensure_usage_refresh_loop(app: &AppHandle) {
         .name("spectra-usage-refresh".to_string())
         .spawn(move || {
             let mut scheduler = crate::usage_refresh::Scheduler::new(unix_now());
+            let mut ag_pending: Option<(u64, std::sync::mpsc::Receiver<crate::usage_refresh::Outcome>)> = None;
             loop {
                 std::thread::sleep(crate::usage_refresh::TICK);
                 let state = worker.state::<crate::AppState>();
@@ -439,16 +440,46 @@ pub(crate) fn ensure_usage_refresh_loop(app: &AppHandle) {
                     // Age/reset labels must advance even with no new response; this performs no lookup.
                     update_taskbar_strip(&worker);
                 }
+                use crate::usage_refresh::{Outcome, Provider};
+                if let Some((attempt, receiver)) = &ag_pending {
+                    let finished = match receiver.try_recv() {
+                        Ok(outcome) => Some(outcome),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Outcome::Failed),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    };
+                    if let Some(outcome) = finished {
+                        scheduler.record(Provider::Antigravity, *attempt, outcome);
+                        ag_pending = None;
+                    }
+                }
+                let ag = snapshots.iter().find(|s| s.provider_id == "antigravity");
+                let ag_reset_at = ag.into_iter().flat_map(|s| &s.windows)
+                    .filter_map(|w| w.resets_at).filter(|at| *at <= now).max();
                 let due = scheduler.plan(crate::usage_refresh::Inputs {
+                    ag_reset_at,
                     now,
                     strip_enabled: enabled,
                     claude_reset_due: claude_reset_due(&snapshots, now),
                     credentials_modified: crate::provider_usage::claude_credentials_modified(),
                 });
-                // Sequential on purpose: never spawn both provider CLIs at once.
+                // Keep Claude and Codex sequential. AG runs off the timer thread
+                // so its 20s deadline cannot block subsequent ticks.
                 for provider in due {
                     let started = std::time::Instant::now();
-                    let result = tauri::async_runtime::block_on(crate::refresh_provider(worker.clone(), provider.id().to_string()));
+                    if provider == Provider::Antigravity {
+                        if ag_pending.is_some() { continue; }
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        ag_pending = Some((unix_now(), rx));
+                        let app = worker.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let result = crate::refresh_provider(app, provider.id().to_string(), true).await;
+                            let outcome = result.as_ref().map(crate::usage_refresh::outcome_for).unwrap_or(Outcome::Failed);
+                            crate::standby::log_timing(&format!("usage_refresh:antigravity:{}", outcome.label()), started.elapsed());
+                            let _ = tx.send(outcome);
+                        });
+                        continue;
+                    }
+                    let result = tauri::async_runtime::block_on(crate::refresh_provider(worker.clone(), provider.id().to_string(), true));
                     let outcome = match &result {
                         Ok(snapshot) => crate::usage_refresh::outcome_for(snapshot),
                         Err(error) => {

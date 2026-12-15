@@ -53,7 +53,7 @@ fn value_color(percent: u8, palette: Palette) -> [u8; 3] {
 
 fn usable(snapshot: &ProviderUsageSnapshot) -> bool {
     matches!(snapshot.connection_state.as_str(), "connected" | "stale") && !snapshot.windows.is_empty()
-        && (snapshot.provider_id != "antigravity" || snapshot.source.as_deref() == Some("antigravity-statusline"))
+        && (snapshot.provider_id != "antigravity" || matches!(snapshot.source.as_deref(), Some("antigravity-statusline" | "antigravity-usage")))
 }
 
 /// 이어받은(stale) 값 중 초기화 시각이 지난 창은 오늘 값이 아니므로 "—"로 둔다.
@@ -138,7 +138,7 @@ fn antigravity_status(snapshot: Option<&ProviderUsageSnapshot>, now: u64) -> &'s
     if snapshot.auth_state == "signed-out" || snapshot.connection_state == "signed-out" { return "CLI 로그인 필요"; }
     if snapshot.connection_state == "error" { return LOOKUP_DELAYED; }
     if !usable(snapshot) { return "CLI 첫 수집 대기"; }
-    if antigravity_stale(snapshot, now) { "갱신 대기 (CLI 캐시)" } else { "CLI 수집값" }
+    if antigravity_stale(snapshot, now) { "갱신 대기 (CLI 캐시)" } else if snapshot.source.as_deref() == Some("antigravity-usage") { "CLI 자동 조회" } else { "CLI 수집값" }
 }
 
 fn claude_status(snapshot: &ProviderUsageSnapshot, now: u64) -> &'static str {
@@ -250,7 +250,7 @@ fn build_model_at(snapshots: &[ProviderUsageSnapshot], theme: StripTheme, now: u
         if id == "antigravity" {
             tooltip_lines.push(format!("Antigravity · Gemini 기준 · {}", antigravity_status(snapshot, now)));
             tooltip_lines.push(format!("마지막 CLI 수집: {}", last_sync_label(snapshot.and_then(|s| s.last_synced_at), now)));
-            tooltip_lines.push("Antigravity CLI 실행 시 갱신 · 직접 Claude 구독과 별도".to_string());
+            tooltip_lines.push("약 5분마다 자동 확인 · 직접 Claude 구독과 별도".to_string());
         }
         // 조회 실패를 넘기며 이어받은 Codex 값에도 Claude와 같은 최신성·수집 시각을 붙인다.
         if let Some(snapshot) = snapshot.filter(|s| id == "codex" && usable(s) && s.connection_state == "stale") {

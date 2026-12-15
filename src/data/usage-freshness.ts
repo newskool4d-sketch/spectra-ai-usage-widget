@@ -15,12 +15,13 @@ export function antigravityFreshness(quota: PlanQuota, now: number): string {
   if (quota.connectionState === "not_installed") return "CLI 설치 필요";
   if (!quota.bridgeInstalled) return "CLI 연결 설정 필요";
   if (quota.connectionState === "signed_out") return "로그인 필요";
-  if (quota.confidence !== "verified" || !quota.windows.length) return "CLI 첫 실행 대기";
+  if (quota.connectionState === "error") return LOOKUP_DELAYED;
+  if (quota.confidence !== "verified" || !quota.windows.length) return "CLI 첫 수집 대기";
   const captured = quota.lastSyncedAtMs;
   if (quota.connectionState !== "connected" || captured == null || !Number.isFinite(captured)
     || captured > now || now - captured >= 86_400_000
-    || quota.windows.some(window => window.resetsAt != null && window.resetsAt <= now)) return "CLI 실행 후 갱신 필요";
-  return "CLI 수집값";
+    || quota.windows.some(window => window.resetsAt != null && window.resetsAt <= now)) return "갱신 대기 (CLI 캐시)";
+  return quota.source === "antigravity-usage" ? "CLI 자동 조회" : "CLI 수집값";
 }
 
 // Keep the labels and expiry boundary aligned with taskbar_strip::claude_status.

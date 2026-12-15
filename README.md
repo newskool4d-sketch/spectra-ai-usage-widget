@@ -101,7 +101,7 @@ Claude는 Claude Code 자격 증명(Windows는 `~/.claude/.credentials.json`, ma
 
 ## 메모리 정책
 
-앱은 과거 시계열을 저장하거나 공급자 사용량을 무조건 폴링하지 않습니다. 시작·수동 새로고침 때 현재 스냅샷만 읽고 Codex App Server는 즉시 종료하며, 작업표시줄 표시가 켜진 동안에만 2분 주기로 재조회하며 실패 시 최대 30분까지 간격을 늘립니다. 자세한 기준은 [`docs/performance/memory-budget.md`](./docs/performance/memory-budget.md)에 있습니다.
+Antigravity 사용량 연결을 켜면 앱 시작과 수동 새로고침 때 로그인된 CLI의 `agy usage --json`을 실행합니다(1.5.22 이상). 작업표시줄 표시가 켜진 동안 Codex·Claude는 약 2분, Antigravity는 약 5분마다 확인합니다. Antigravity는 초기화 시각이 지나면 먼저 재조회하고, 20초 안에 응답이 없으면 유효한 이전 값만 표시합니다. 실패가 이어지면 재시도 간격을 최대 30분까지 늘립니다. 기존 상태줄 수집도 유지하며 둘 중 최신 수치를 사용합니다. 브리지를 제거하면 Antigravity 자동 조회도 중지됩니다. 자세한 기준은 [`docs/performance/memory-budget.md`](./docs/performance/memory-budget.md)에 있습니다.
 
 ## 디자인 방향
 

@@ -10,6 +10,7 @@ use crate::provider_usage::{ProviderUsageSnapshot, CLAUDE_TOKEN_EXPIRED};
 pub const TICK: Duration = Duration::from_secs(15);
 /// Regular refresh interval per provider.
 pub const INTERVAL_SECS: u64 = 120;
+pub const AG_INTERVAL_SECS: u64 = 300;
 /// Minimum gap before a Claude reset boundary triggers another attempt.
 pub const RESET_RETRY_SECS: u64 = 60;
 /// Upper bound for the exponential failure backoff.
@@ -63,6 +64,7 @@ pub struct Inputs {
     pub now: u64,
     pub strip_enabled: bool,
     pub claude_reset_due: bool,
+    pub ag_reset_at: Option<u64>,
     /// Modification stamp of Claude Code's credentials file, `None` when unreadable.
     pub credentials_modified: Option<u64>,
 }
@@ -139,7 +141,11 @@ impl Scheduler {
         if self.codex.interval_due(now) {
             due.push(Provider::Codex);
         }
-        if self.antigravity.interval_due(now) {
+        // A boundary is consumed by the first attempt after it. A stale cache
+        // must not cause a new process on every 15-second tick.
+        let ag = &self.antigravity;
+        let reset = input.ag_reset_at.is_some_and(|at| at > ag.last_attempt && at <= now);
+        if ag.allowed(now) && (reset || ag.failures > 0 || ag.elapsed(now) >= AG_INTERVAL_SECS) {
             due.push(Provider::Antigravity);
         }
         due
@@ -176,14 +182,16 @@ mod tests {
     use crate::provider_usage::ProviderUsageSnapshot;
 
     fn input(now: u64) -> Inputs {
-        Inputs { now, strip_enabled: true, claude_reset_due: false, credentials_modified: Some(1) }
+        Inputs { now, strip_enabled: true, claude_reset_due: false, ag_reset_at: None, credentials_modified: Some(1) }
     }
 
     #[test]
     fn first_periodic_refresh_waits_one_full_interval_after_start() {
         let mut scheduler = Scheduler::new(1_000);
         assert!(scheduler.plan(input(1_000 + INTERVAL_SECS - 1)).is_empty());
-        assert_eq!(scheduler.plan(input(1_000 + INTERVAL_SECS)), vec![Provider::Claude, Provider::Codex, Provider::Antigravity]);
+        assert_eq!(scheduler.plan(input(1_000 + INTERVAL_SECS)), vec![Provider::Claude, Provider::Codex]);
+        assert!(!scheduler.plan(input(1_299)).contains(&Provider::Antigravity));
+        assert!(scheduler.plan(input(1_300)).contains(&Provider::Antigravity));
     }
 
     #[test]
@@ -203,7 +211,23 @@ mod tests {
         scheduler.record(Provider::Antigravity, 100, Outcome::Ok);
         assert_eq!(scheduler.plan(input(120)), vec![Provider::Claude]);
         scheduler.record(Provider::Claude, 120, Outcome::Ok);
-        assert_eq!(scheduler.plan(input(220)), vec![Provider::Codex, Provider::Antigravity]);
+        assert_eq!(scheduler.plan(input(220)), vec![Provider::Codex]);
+    }
+
+    #[test]
+    fn ag_reset_runs_once_backoff_then_returns_to_five_minutes() {
+        let mut scheduler = Scheduler::new(1000);
+        let due = |scheduler: &mut Scheduler, now| {
+            scheduler.plan(Inputs { ag_reset_at: Some(1040), ..input(now) }).contains(&Provider::Antigravity)
+        };
+        assert!(!due(&mut scheduler, 1039));
+        assert!(due(&mut scheduler, 1040));
+        scheduler.record(Provider::Antigravity, 1040, Outcome::Failed);
+        assert!(!due(&mut scheduler, 1159));
+        assert!(due(&mut scheduler, 1160));
+        scheduler.record(Provider::Antigravity, 1160, Outcome::Ok);
+        assert!(!due(&mut scheduler, 1459));
+        assert!(due(&mut scheduler, 1460));
     }
 
     #[test]

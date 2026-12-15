@@ -63,9 +63,9 @@ export const providerCapabilities: Readonly<Record<ProviderId, ProviderCapabilit
     tokenUrl: null,
     clientIdEnv: null,
     connectionStatus: "supported",
-    quotaEndpoint: "Antigravity CLI statusline quota",
+    quotaEndpoint: "Antigravity CLI usage --json / statusline",
     quotaEndpointStatus: "remaining-published",
-    docs: Object.freeze(["https://antigravity.google/docs/cli/statusline"]),
+    docs: Object.freeze(["https://antigravity.google/docs/cli/statusline", "https://antigravity.google/docs/cli/commands/usage/"]),
     reviewedAt: "2026-11-02"
   },
   claude: {

@@ -67,7 +67,7 @@ export type NativeProviderUsageSnapshot = Readonly<{
   connectionState: "not-installed" | "signed-out" | "waiting-for-usage" | "connected" | "stale" | "error";
   authMethod: string | null;
   planType: string | null;
-  source: "codex-app-server" | "claude-statusline" | "claude-usage-api" | "antigravity-statusline" | null;
+  source: "codex-app-server" | "claude-statusline" | "claude-usage-api" | "antigravity-statusline" | "antigravity-usage" | null;
   lastSyncedAt: number | null;
   bridgeInstalled: boolean;
   windows: readonly NativeProviderQuotaWindow[];
@@ -168,10 +168,10 @@ export async function removeNativeCredential(providerId: ProviderId): Promise<bo
   return true;
 }
 
-export async function getNativeProviderUsage(providerId: ProviderId): Promise<NativeProviderUsageSnapshot | null> {
+export async function getNativeProviderUsage(providerId: ProviderId, cacheOnly = false): Promise<NativeProviderUsageSnapshot | null> {
   const command = invoke();
   if (!command) return null;
-  return command<NativeProviderUsageSnapshot>("provider_usage_snapshot", { providerId });
+  return command<NativeProviderUsageSnapshot>("provider_usage_snapshot", { providerId, cacheOnly });
 }
 
 export async function startNativeProviderLogin(providerId: ProviderId): Promise<NativeProviderActionResult | null> {

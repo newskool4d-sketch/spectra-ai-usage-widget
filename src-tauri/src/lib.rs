@@ -40,6 +40,7 @@ pub struct AppState {
     pending_oauth: Mutex<Option<oauth_callback::PendingOAuth>>,
     #[cfg(feature = "native-oauth")]
     loopback_listener: Mutex<Option<TcpListener>>,
+    agy_lookup: Mutex<antigravity::Lookup>,
     pub(crate) ui: Mutex<standby::UiPrefs>,
     pub(crate) window_mode: Mutex<desktop_shell::WindowMode>,
     pub(crate) last_snapshots: Mutex<Vec<provider_usage::ProviderUsageSnapshot>>,
@@ -281,10 +282,21 @@ pub(crate) const PROVIDER_USAGE_EVENT: &str = "provider-usage-updated";
 pub(crate) async fn refresh_provider(
     app: AppHandle,
     provider_id: String,
+    live_ag: bool,
 ) -> Result<provider_usage::ProviderUsageSnapshot, String> {
     let ticket = app.state::<AppState>().begin_snapshot_request(&provider_id);
     let worker_provider_id = provider_id.clone();
-    let snapshot = tauri::async_runtime::spawn_blocking(move || provider_usage::snapshot(&worker_provider_id))
+    let handle = app.clone();
+    let requested = std::time::Instant::now();
+    let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        if worker_provider_id == "antigravity" {
+            let state = handle.state::<AppState>();
+            let mut lookup = state.agy_lookup.lock().unwrap_or_else(|err| err.into_inner());
+            lookup.refresh(live_ag, requested)
+        } else {
+            provider_usage::snapshot(&worker_provider_id)
+        }
+    })
         .await
         .map_err(|_| "provider usage worker failed".to_string())?;
     // A newer request for the same provider may have finished first; the standby cache, the
@@ -312,8 +324,9 @@ pub(crate) async fn refresh_provider(
 async fn provider_usage_snapshot(
     app: AppHandle,
     provider_id: String,
+    cache_only: Option<bool>,
 ) -> Result<provider_usage::ProviderUsageSnapshot, String> {
-    refresh_provider(app, provider_id).await
+    refresh_provider(app, provider_id, !cache_only.unwrap_or(false)).await
 }
 
 #[tauri::command]

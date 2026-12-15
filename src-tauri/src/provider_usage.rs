@@ -1212,6 +1212,27 @@ fn wait_with_timeout(mut child: Child, input: Option<&[u8]>, timeout: Duration, 
     result
 }
 
+/// Non-interactive quota command only. Prefer the Windows installer location
+/// even when the running desktop session has not picked up a new PATH.
+pub(crate) fn agy_usage(dir: &Path) -> Result<Vec<u8>, &'static str> {
+    #[cfg(windows)]
+    let installed = env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .map(|p| p.join("agy").join("bin").join("agy.exe"))
+        .filter(|p| p.is_absolute() && p.is_file())
+        .map(|path| CommandSpec { path, kind: CommandKind::Direct });
+    #[cfg(not(windows))]
+    let installed: Option<CommandSpec> = None;
+    let spec = installed.or_else(|| resolve_command("agy"))
+        .filter(|s| s.path.is_absolute() && matches!(s.kind, CommandKind::Direct))
+        .ok_or("agy-unavailable")?;
+    let mut command = spec.command(&["usage", "--json"]);
+    command.current_dir(dir).stdin(Stdio::null());
+    let output = output_with_timeout(&mut command, Duration::from_secs(20), MAX_COMMAND_OUTPUT_BYTES)
+        .map_err(|_| "agy-command")?;
+    if !output.status.success() { return Err("agy-failed"); }
+    Ok(output.stdout)
+}
+
 fn command_output(spec: &CommandSpec, args: &[&str]) -> Result<Output, String> {
     let mut command = spec.command(args);
     command.stdin(Stdio::null());

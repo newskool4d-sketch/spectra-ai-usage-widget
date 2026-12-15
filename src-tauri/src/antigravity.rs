@@ -2,7 +2,7 @@
 //! https://antigravity.google/docs/cli/statusline
 //! No credentials, process inspection, private RPC, conversation data or raw payloads
 //! are read or retained. Only supported quota fractions, reset times and plan tier
-//! cross the status-line boundary. The CLI must run to deliver new snapshots.
+//! cross the status-line boundary. The app also runs agy usage --json when connected.
 
 use std::env;
 use std::ffi::OsString;
@@ -317,7 +317,7 @@ fn action(success: bool, installed: bool) -> ProviderActionResult {
         provider_id: "antigravity".into(),
         status: if !success { "not-available" } else if installed { "bridge-installed" } else { "bridge-removed" }.into(),
         message: if !success { "Antigravity CLI의 기존 설정을 보존하며 사용량 연결을 변경하지 못했습니다." }
-            else if installed { "Antigravity CLI 사용량 연결을 설정했습니다. agy를 새로 실행하면 수치가 갱신됩니다. 기존 상태선 출력은 보존됩니다." }
+            else if installed { "Antigravity CLI 사용량 연결을 설정했습니다. 앱에서 자동으로 사용량을 확인합니다. 기존 상태선 출력은 보존됩니다." }
             else { "Antigravity 사용량 연결을 해제하고 이전 상태선 설정을 복원했습니다." }.into(),
     }
 }
@@ -342,8 +342,8 @@ fn snapshot_at(cache: Option<Cache>, runtime: bool, bridge: bool, now: u64) -> P
         auth_method: Some("provider-delegated".into()), plan_type: None, source: None,
         last_synced_at: None, bridge_installed: bridge, windows: Vec::new(), live_failure: None,
         message: if !runtime { "Antigravity CLI(agy)를 찾지 못했습니다." }
-            else if !bridge { "사용량 연결을 설정한 뒤 Antigravity CLI(agy)를 실행해 주세요." }
-            else { "Antigravity CLI(agy)를 새로 실행하면 모델군별 한도가 전달됩니다. 아직 수신한 데이터가 없습니다." }.into(),
+            else if !bridge { "자동 갱신을 사용하려면 사용량 연결을 설정하세요." }
+            else { "모델군별 한도를 확인하고 있습니다." }.into(),
     };
     if !runtime || !bridge { return result; }
     let Some(cache) = cache.filter(|cache| cache.captured_at <= now && cache.captured_at > 0) else { return result; };
@@ -365,16 +365,135 @@ fn snapshot_at(cache: Option<Cache>, runtime: bool, bridge: bool, now: u64) -> P
     result.plan_type = cache.plan;
     result.source = Some("antigravity-statusline".into());
     result.last_synced_at = Some(cache.captured_at);
-    result.message = if stale { "Antigravity CLI의 마지막 수신값입니다. agy를 실행하면 갱신됩니다." }
-        else { "Antigravity CLI 공식 상태선에서 수신했습니다. GUI 앱만 사용하면 자동 갱신되지 않습니다." }.into();
+    result.message = if stale { "Antigravity CLI의 마지막 수신값입니다. 새로고침으로 다시 확인하세요." }
+        else { "Antigravity CLI에서 사용량을 확인했습니다." }.into();
     result
 }
 
+// Keep the two writers independent. A CLI session may deliver a status line
+// while the background process is still querying the same account.
+fn usage_path() -> Option<PathBuf> {
+    provider_usage::app_data_dir().map(|dir| dir.join("antigravity-cli-usage.json"))
+}
+
+fn read_cache(path: Option<PathBuf>, now: u64) -> Option<Cache> {
+    let cache: Cache = serde_json::from_value(provider_usage::read_json(&path?).ok()?).ok()?;
+    (cache.captured_at > 0 && cache.captured_at <= now && !cache.quotas.is_empty()).then_some(cache)
+}
+
+fn connected() -> bool {
+    settings_path().and_then(|path| provider_usage::read_json(&path).ok())
+        .is_some_and(|settings| enabled_statusline(&settings))
+}
+
+fn newest(status: Option<Cache>, usage: Option<Cache>) -> (Option<Cache>, bool) {
+    if usage.as_ref().is_some_and(|a| status.as_ref().map_or(true, |b| a.captured_at >= b.captured_at)) {
+        (usage, true)
+    } else {
+        (status, false)
+    }
+}
+
 pub fn snapshot() -> ProviderUsageSnapshot {
-    let cache = cache_path().and_then(|path| provider_usage::read_json(&path).ok())
-        .and_then(|value| serde_json::from_value(value).ok());
-    let bridge = settings_path().and_then(|path| provider_usage::read_json(&path).ok()).is_some_and(|settings| enabled_statusline(&settings));
-    snapshot_at(cache, runtime_available(), bridge, provider_usage::unix_now())
+    let now = provider_usage::unix_now();
+    let (cache, direct) = newest(read_cache(cache_path(), now), read_cache(usage_path(), now));
+    let mut result = snapshot_at(cache, runtime_available(), connected(), now);
+    if direct && !result.windows.is_empty() {
+        result.source = Some("antigravity-usage".into());
+    }
+    result
+}
+
+// Read only the structured command payload, never the human-readable response,
+// account metadata, conversation id or token counters.
+fn parse_usage(bytes: &[u8], now: u64) -> Option<Cache> {
+    let json: Value = serde_json::from_slice(bytes).ok()?;
+    let groups = json.pointer("/command/data/groups")?.as_array()?;
+    let mut buckets = serde_json::Map::new();
+    for group in groups {
+        let Some(items) = group.get("buckets").and_then(Value::as_array) else { continue };
+        for item in items {
+            let Some(id) = item.get("id").and_then(Value::as_str) else { continue };
+            let Some((_, period)) = bucket_parts(id) else { continue };
+            if item.get("disabled").and_then(Value::as_bool) == Some(true) { continue; }
+            if let Some(window) = item.get("window").and_then(Value::as_str) {
+                if !matches!((period, window), ("weekly", "weekly" | "7d") | ("rolling", "5h" | "rolling")) {
+                    continue;
+                }
+            }
+            let Some(fraction) = item.get("remaining_fraction").and_then(Value::as_f64)
+                .filter(|v| (0.0..=1.0).contains(v)) else { continue };
+            if let Some(reset) = item.get("reset_time").filter(|v| !v.is_null()) {
+                let Some(epoch) = reset.as_str().and_then(provider_usage::parse_rfc3339_seconds) else { continue };
+                if epoch <= now { continue; }
+            }
+            if buckets.get(id).and_then(|v: &Value| v["remaining_fraction"].as_f64())
+                .is_some_and(|old| old <= fraction) { continue; }
+            buckets.insert(id.to_string(), json!({
+                "remaining_fraction": fraction,
+                "reset_time": item.get("reset_time"),
+                "reset_in_seconds": item.get("reset_in_seconds")
+            }));
+        }
+    }
+    extract_cache(&json!({"product": "antigravity", "quota": buckets}), now)
+}
+
+fn collect_usage() -> Result<(), &'static str> {
+    let path = usage_path().ok_or("agy-path")?;
+    let dir = path.parent().ok_or("agy-path")?;
+    fs::create_dir_all(dir).map_err(|_| "agy-path")?;
+    let bytes = provider_usage::agy_usage(dir)?;
+    let now = provider_usage::unix_now();
+    let mut cache = parse_usage(&bytes, now).ok_or("agy-format")?;
+    // No plan field in usage JSON. Preserve the sanitized plan from the bridge.
+    if let Some(status) = read_cache(cache_path(), now) {
+        cache.plan = status.plan;
+    }
+    if !connected() { return Ok(()); }
+    write_json_atomic(&path, &serde_json::to_value(cache).map_err(|_| "agy-format")?)
+        .map_err(|_| "agy-write")
+}
+
+#[derive(Default)]
+pub(crate) struct Lookup {
+    completed: Option<std::time::Instant>,
+    failure: Option<(u64, &'static str)>,
+}
+
+impl Lookup {
+    // Called inside spawn_blocking. Serialize cache reads with active lookups so
+    // focus/30s UI polls can neither start an extra CLI nor publish older data.
+    pub(crate) fn refresh(&mut self, live: bool, requested: std::time::Instant) -> ProviderUsageSnapshot {
+        self.refresh_with(live, requested, snapshot, collect_usage)
+    }
+
+    fn refresh_with(&mut self, live: bool, requested: std::time::Instant,
+        read: impl Fn() -> ProviderUsageSnapshot,
+        collect: impl FnOnce() -> Result<(), &'static str>,
+    ) -> ProviderUsageSnapshot {
+        let mut result = read();
+        if !result.runtime_available || !result.bridge_installed {
+            self.failure = None;
+            return result;
+        }
+        if live && !self.completed.is_some_and(|done| done >= requested) {
+            let outcome = collect();
+            self.completed = Some(std::time::Instant::now());
+            self.failure = outcome.err().map(|reason| (provider_usage::unix_now(), reason));
+            result = read();
+        }
+        if let Some((failed, reason)) = self.failure {
+            if result.last_synced_at.is_some_and(|at| at > failed) {
+                self.failure = None;
+            } else if result.bridge_installed && result.runtime_available {
+                result.live_failure = Some(reason.into());
+                result.connection_state = if result.windows.is_empty() { "error" } else { "stale" }.into();
+                result.message = "사용량 확인 지연 · agy 버전과 로그인 상태를 확인하세요. 이전 값은 초기화 전까지만 표시됩니다.".into();
+            }
+        }
+        result
+    }
 }
 
 pub fn run_statusline_bridge() -> bool {
@@ -404,6 +523,76 @@ pub fn run_statusline_bridge() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failure_preserves_capture_and_cache_polls_and_concurrent_requests_do_not_relaunch() {
+        let mut lookup = Lookup::default();
+        let old = || snapshot_at(Some(Cache {
+            captured_at: 1000, plan: None,
+            quotas: vec![Quota { group: "gemini".into(), period: "weekly".into(), remaining: 82.0, resets_at: Some(1300) }],
+        }), true, true, 1100);
+        let start = std::time::Instant::now();
+        let failure = lookup.refresh_with(true, start, old, || Err("agy-command"));
+        assert_eq!(failure.connection_state, "stale");
+        assert_eq!(failure.last_synced_at, Some(1000));
+        assert_eq!(crate::taskbar_strip::provider_remaining(&failure, 1150), Some(82));
+        assert_eq!(crate::taskbar_strip::provider_remaining(&failure, 1300), None);
+        for live in [true, false] {
+            assert!(lookup.refresh_with(live, start, old, || panic!("duplicate query")).live_failure.is_some());
+        }
+        let after = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(lookup.refresh_with(false, after, old, || panic!("passive query")).live_failure.is_some());
+        assert!(lookup.refresh_with(true, after, old, || Ok(())).live_failure.is_none());
+        let off = || snapshot_at(None, true, false, 1100);
+        assert!(!lookup.refresh_with(true, after, off, || panic!("disabled")).bridge_installed);
+    }
+
+    #[test]
+    fn usage_json_accepts_real_bucket_shapes_and_retains_only_quota() {
+        let payload = json!({"conversation_id":"PRIVATE","response":"PRIVATE","command":{"data":{"groups":[
+            {"buckets":[
+                {"id":"gemini-5h","window":"5h","remaining_fraction":1.0,"reset_time":"2030-12-15T08:59:43Z"},
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9695,"reset_time":"2030-12-20T11:36:00Z"}
+            ]},
+            {"buckets":[
+                {"id":"3p-5h","window":"5h","remaining_fraction":0.15},
+                {"id":"new-model-weekly","window":"weekly","remaining_fraction":0.2},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.01,"disabled":true},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.02,"reset_time":"2020-01-01T00:00:00Z"}
+            ]}
+        ]}}});
+        let now = 1_794_000_000;
+        let cache = parse_usage(&serde_json::to_vec(&payload).unwrap(), now).unwrap();
+        assert_eq!(cache.quotas.len(), 4);
+        assert!(!serde_json::to_string(&cache).unwrap().contains("PRIVATE"));
+        let mut snapshot = snapshot_at(Some(cache), true, true, now);
+        snapshot.source = Some("antigravity-usage".into());
+        assert!(snapshot.windows.iter().any(|w| w.model_group_id.as_deref() == Some("new-model")));
+        assert_eq!(crate::taskbar_strip::provider_remaining(&snapshot, now), Some(97));
+        assert_eq!(crate::taskbar_strip::provider_remaining(&snapshot, 2_000_000_000), None);
+    }
+
+    #[test]
+    fn rejects_unusable_usage_instead_of_overwriting_valid_values() {
+        for data in [b"not-json".as_slice(), b"{}", br#"{"command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-5h","window":"weekly","remaining_fraction":0.12},
+            {"id":"gemini-5h","remaining_fraction":1.1},
+            {"id":"gemini-5h","remaining_amount":12},
+            {"id":"gemini-5h","remaining_fraction":0.1,"reset_time":"invalid"}
+        ]}]}}}"#] {
+            assert!(parse_usage(data, 1000).is_none());
+        }
+    }
+
+    #[test]
+    fn later_status_line_wins_and_older_status_line_cannot_roll_back_usage() {
+        let make = |t| Some(Cache { captured_at: t, plan: None, quotas: vec![] });
+        assert!(newest(make(2), make(3)).1);
+        assert!(!newest(make(4), make(3)).1);
+        assert!(newest(None, make(3)).1);
+        assert!(!newest(make(4), None).1);
+    }
+
+
 
     fn payload() -> Value {
         json!({"product":"antigravity", "plan_tier":"Pro", "email":"PRIVATE_EMAIL", "conversation_title":"PRIVATE_TITLE", "cwd":"PRIVATE_PATH", "quota": {

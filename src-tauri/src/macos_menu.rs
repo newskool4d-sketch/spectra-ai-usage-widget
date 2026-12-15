@@ -20,7 +20,7 @@ fn verified(snapshot: &ProviderUsageSnapshot) -> bool {
         && match snapshot.provider_id.as_str() {
             "codex" => snapshot.source.as_deref() == Some("codex-app-server"),
             "claude" => matches!(snapshot.source.as_deref(), Some("claude-usage-api" | "claude-statusline")),
-            "antigravity" => snapshot.source.as_deref() == Some("antigravity-statusline"),
+            "antigravity" => matches!(snapshot.source.as_deref(), Some("antigravity-statusline" | "antigravity-usage")),
             _ => false,
         }
 }
