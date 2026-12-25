@@ -416,9 +416,18 @@ fn set_strip(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> Resul
     desktop_shell::update_taskbar_strip(&app);
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if enabled {
-        desktop_shell::ensure_usage_refresh_loop(&app);
+        desktop_shell::ensure_usage_refresh_loop(&app, false);
     }
     Ok(prefs)
+}
+
+// The Windows scheduler and the single-instance callback both include argv[0].
+// Only a dedicated login invocation may suppress the mini window.
+fn taskbar_only(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> bool {
+    let mut args = args.into_iter().skip(1);
+    cfg!(target_os = "windows")
+        && args.next().is_some_and(|arg| arg.as_ref() == "--taskbar-only")
+        && args.next().is_none()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -430,8 +439,10 @@ pub fn run() {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let _ = desktop_shell::show_main_window(app, desktop_shell::WindowMode::Mini);
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !taskbar_only(args) {
+                let _ = desktop_shell::show_main_window(app, desktop_shell::WindowMode::Mini);
+            }
         }));
     }
 
@@ -473,15 +484,17 @@ pub fn run() {
         ])
         .setup(|app| {
             desktop_shell::install(app)?;
-            if let Err(error) = desktop_shell::create_initial_window(app.handle(), desktop_shell::WindowMode::Mini) {
-                // The tray is already installed, so a failed first show must not abort
-                // startup; the user can reopen the window from the tray.
-                eprintln!("spectra: main window could not be shown at startup: {error}");
+            let login = taskbar_only(std::env::args_os());
+            if !login {
+                if let Err(error) = desktop_shell::create_initial_window(app.handle(), desktop_shell::WindowMode::Mini) {
+                    // The tray remains available even if the first show fails.
+                    eprintln!("spectra: main window could not be shown at startup: {error}");
+                }
             }
             desktop_shell::update_taskbar_strip(app.handle());
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if app.state::<AppState>().ui.lock().map(|prefs| prefs.strip).unwrap_or(false) {
-                desktop_shell::ensure_usage_refresh_loop(app.handle());
+                desktop_shell::ensure_usage_refresh_loop(app.handle(), login);
             }
 
             #[cfg(feature = "native-oauth")]
@@ -531,6 +544,15 @@ pub fn run_cli_mode() -> bool {
 #[cfg(test)]
 mod app_state_tests {
     use super::*;
+
+    #[test]
+    fn taskbar_only_is_exclusive_to_windows_login() {
+        assert_eq!(taskbar_only(["SPECTRA.exe", "--taskbar-only"]), cfg!(target_os = "windows"));
+        assert!(!taskbar_only(["SPECTRA.exe"]));
+        assert!(!taskbar_only(["SPECTRA.exe", "spectra://open"]));
+        assert!(!taskbar_only(["SPECTRA.exe", "--taskbar-only", "spectra://open"]));
+        assert!(!taskbar_only(["SPECTRA.exe", "--taskbar-only-extra"]));
+    }
 
     fn make_snapshot(provider_id: &str, message: &str) -> provider_usage::ProviderUsageSnapshot {
         provider_usage::ProviderUsageSnapshot {

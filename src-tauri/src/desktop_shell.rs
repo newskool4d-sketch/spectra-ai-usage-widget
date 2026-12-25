@@ -411,7 +411,7 @@ pub(crate) fn update_taskbar_strip<R: Runtime>(app: &AppHandle<R>) {
 /// boundary, an immediate retry when Claude Code rewrites its credentials, exponential backoff
 /// on failures, including an OAuth token that stays expired (spec 2026-09-18 §2-3).
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-pub(crate) fn ensure_usage_refresh_loop(app: &AppHandle) {
+pub(crate) fn ensure_usage_refresh_loop(app: &AppHandle, taskbar_start: bool) {
     let state = app.state::<crate::AppState>();
     if !state.ui.lock().map(|prefs| prefs.strip).unwrap_or(false) {
         return;
@@ -428,10 +428,14 @@ pub(crate) fn ensure_usage_refresh_loop(app: &AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("spectra-usage-refresh".to_string())
         .spawn(move || {
-            let mut scheduler = crate::usage_refresh::Scheduler::new(unix_now());
+            let mut scheduler = crate::usage_refresh::Scheduler::at_start(unix_now(), taskbar_start);
+            let mut refresh_now = taskbar_start;
             let mut ag_pending: Option<(u64, std::sync::mpsc::Receiver<crate::usage_refresh::Outcome>)> = None;
             loop {
-                std::thread::sleep(crate::usage_refresh::TICK);
+                if !refresh_now {
+                    std::thread::sleep(crate::usage_refresh::TICK);
+                }
+                refresh_now = false;
                 let state = worker.state::<crate::AppState>();
                 let enabled = state.ui.lock().map(|prefs| prefs.strip).unwrap_or(false);
                 let snapshots = state.last_snapshots.lock().map(|list| list.clone()).unwrap_or_default();

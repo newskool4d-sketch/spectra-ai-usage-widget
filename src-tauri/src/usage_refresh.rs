@@ -108,6 +108,12 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    // Without a WebView there is no initial UI fetch. Make all three providers
+    // due on the first native tick, then use the usual intervals and backoff.
+    pub fn at_start(now: u64, taskbar_start: bool) -> Self {
+        Self::new(if taskbar_start { 0 } else { now })
+    }
+
     /// `now` counts as the first attempt: the WebView boots with its own refresh, so the
     /// loop must not repeat it within the first tick.
     pub fn new(now: u64) -> Self {
@@ -186,8 +192,22 @@ mod tests {
     }
 
     #[test]
+    fn taskbar_start_refreshes_once_without_a_webview() {
+        let mut scheduler = Scheduler::at_start(1_000, true);
+        let first = scheduler.plan(input(1_000));
+        assert_eq!(first, vec![Provider::Claude, Provider::Codex, Provider::Antigravity]);
+        for provider in first {
+            scheduler.record(provider, 1_000, Outcome::Ok);
+        }
+        assert!(scheduler.plan(input(1_015)).is_empty());
+        assert_eq!(scheduler.plan(input(1_120)), vec![Provider::Claude, Provider::Codex]);
+        assert!(!scheduler.plan(input(1_299)).contains(&Provider::Antigravity));
+        assert!(scheduler.plan(input(1_300)).contains(&Provider::Antigravity));
+    }
+
+    #[test]
     fn first_periodic_refresh_waits_one_full_interval_after_start() {
-        let mut scheduler = Scheduler::new(1_000);
+        let mut scheduler = Scheduler::at_start(1_000, false);
         assert!(scheduler.plan(input(1_000 + INTERVAL_SECS - 1)).is_empty());
         assert_eq!(scheduler.plan(input(1_000 + INTERVAL_SECS)), vec![Provider::Claude, Provider::Codex]);
         assert!(!scheduler.plan(input(1_299)).contains(&Provider::Antigravity));

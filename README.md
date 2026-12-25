@@ -99,6 +99,16 @@ Claude는 Claude Code 자격 증명(Windows는 `~/.claude/.credentials.json`, ma
 
 공급자별 공식 인터페이스와 호환성 범위는 [`docs/integrations/provider-capability-matrix.md`](./docs/integrations/provider-capability-matrix.md), 데이터·자격 증명 경계는 [`docs/integrations/native-oauth.md`](./docs/integrations/native-oauth.md)에 기록합니다. 현재 활성 흐름은 별도 client ID나 SPECTRA 소유 token vault를 요구하지 않습니다. 공식 CLI가 자격 증명을 계속 관리합니다.
 
+## Windows 로그인 시 작업표시줄에서 시작하기
+
+이 소스로 빌드한 Windows 실행 파일에 `--taskbar-only` 인수 하나만 전달하면 미니 창과 WebView2를 만들지 않고 트레이에서 시작합니다. 로그인 예약의 실행 파일은 `spectra-native.exe`로, 인수는 `--taskbar-only`로 지정합니다. 사용 중인 구버전 실행 파일에는 이 옵션이 없을 수 있습니다.
+
+설정에서 **작업표시줄 표시**를 켜 두면 본체가 즉시 사용량 조회를 시작합니다. 표시할 수치가 하나 이상 확보되면 작업표시줄에 나타납니다. 모든 조회가 실패하면 트레이 아이콘에서 창을 열어 연결을 확인할 수 있습니다.
+
+같은 로그인 명령을 반복해도 이미 실행 중인 이 버전의 창을 열지 않습니다. 인수 없이 직접 실행하거나 트레이 아이콘을 누르면 미니 창을 열 수 있습니다. **메모리 절약 대기**를 켜 두면 창을 닫을 때 WebView2를 다시 해제합니다. 두 설정은 로그인 명령으로 변경되지 않습니다.
+
+앱 업데이트는 미니 창이나 대시보드를 열 때 자동으로 확인합니다. 트레이에만 머무는 동안에는 새 버전 안내가 표시되지 않습니다.
+
 ## 메모리 정책
 
 Antigravity 사용량 연결을 켜면 앱 시작과 수동 새로고침 때 로그인된 CLI의 `agy usage --json`을 실행합니다(1.5.22 이상). 작업표시줄 표시가 켜진 동안 Codex·Claude는 약 2분, Antigravity는 약 5분마다 확인합니다. Antigravity는 초기화 시각이 지나면 먼저 재조회하고, 20초 안에 응답이 없으면 유효한 이전 값만 표시합니다. 실패가 이어지면 재시도 간격을 최대 30분까지 늘립니다. 기존 상태줄 수집도 유지하며 둘 중 최신 수치를 사용합니다. 브리지를 제거하면 Antigravity 자동 조회도 중지됩니다. 자세한 기준은 [`docs/performance/memory-budget.md`](./docs/performance/memory-budget.md)에 있습니다.
